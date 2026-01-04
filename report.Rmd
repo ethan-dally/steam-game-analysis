@@ -1,0 +1,702 @@
+---
+title: "How Are Games Released on Steam"
+output:
+  html_document: default
+  pdf_document: default
+---
+
+```{r setup, include=FALSE}
+# Load required packages
+library(tidyverse)
+library(lubridate)
+library(janitor)
+library(patchwork)
+library(viridis)
+
+
+library(dplyr)
+library(purrr)
+library(tidyr)
+library(pdp)
+library(randomForest)
+library(stringi)
+
+# Set global chunk options
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+# Introduction
+
+I'm doing this analysis with the hope of provide aspiring game developers with useful information on how to price their game, which genres perform the best, and which variables played the greatest factor in the success of their game.
+
+However we have a few considerations regarding our goal:
+
+-   The data set includes *almost* all the games on steam in 2023. This is bad, as a significant proportion of listings are low-effort listings, which aren't helpful data points to any aspiring game developer.
+
+-   The data set also has an inherent survivor ship bias when looking at older listings. This is because many unsuccessful older titles get removed from the platform, possibly making the later years appear more successful.
+
+-   AAA developers also dominate certain categories within the data set so we have to be mindful of this and take into consideration the scope of your game.
+
+Within the analysis, I'll do my best to take into account these factors and deal with the data properly, regardless, I think the findings are interesting.
+
+## Cleaning The Data We're Working With
+
+The data we have has many ghost rows, outlier values, and takes string types for everything.
+
+```{r}
+# Path to dataset
+steam_raw <- read_csv("data/Steam_Trends_2023_by_evlko_and_Sadari.csv")
+glimpse(steam_raw)
+```
+
+We have handled this with the following code below.
+
+```{r}
+#cleaning into new 'steam' df
+steam <- steam_raw %>%
+  #the default names in the data set weren't nice...
+  rename(
+    launch_price = `Launch Price`,
+    revenue_est = `Revenue Estimated`,
+    review_score_fancy = `Reviews Score Fancy`,
+    release_date = `Release Date`
+  ) %>%
+  #remove the ghost cols
+  select(-`Reviews D7`, -`Reviews D30`, -`Reviews D90`, -name_slug) %>%
+  #changing the data types to useful numeric vals
+  mutate(
+    launch_price  = readr::parse_number(`launch_price`),
+    revenue_est   = readr::parse_number(`revenue_est`),
+    review_score  = readr::parse_number(`review_score_fancy`),
+    release_date  = as.Date(`release_date`),
+    release_month = lubridate::month(release_date, label = TRUE)
+  )
+glimpse(steam)
+```
+
+## Motivation for our analysis
+
+Why should we care about optimising how we go about creating games for steam? Here's a couple graphs that show some top level data of whats going on in the steam games market, and how imbalanced the revenue distribution is.
+
+```{r, echo=FALSE}
+# 2. Popularity buckets
+p1 <- steam %>%
+  filter(!is.na(`Reviews Total`)) %>%
+  mutate(
+    popularity_bucket = cut(
+      `Reviews Total`,
+      breaks = c(0, 10, 50, 200, 1000, 5000, 20000, Inf),
+      labels = c("0–10", "11–50", "51–200", "201–1000", "1001–5000", "5001–20000", "20000+")
+    )
+  ) %>%
+  filter(!is.na(popularity_bucket)) %>%
+  count(popularity_bucket) %>%
+  ggplot(aes(popularity_bucket, n, fill = popularity_bucket)) +
+  geom_col(alpha = 0.9) +
+  scale_fill_viridis_d(option = "C", guide = "none") +
+  labs(
+    title = "Distribution of Game Popularity",
+    x = "Review Count Bucket",
+    y = "Number of Games"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    plot.margin = ggplot2::margin(10, 10, 10, 10),
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+
+# Top 10 games table
+top10 <- steam %>%
+  arrange(desc(revenue_est)) %>%
+  select(Title, launch_price, review_score, `Reviews Total`, revenue_est) %>%
+  slice(1:10)
+
+p2 <- steam %>%
+  filter(!is.na(revenue_est)) %>%
+  arrange(desc(revenue_est)) %>%
+  slice(1:10) %>%
+  mutate(
+    Title_clean = iconv(Title, from = "UTF-8", to = "ASCII", sub = ""),
+    Title_clean = stri_trans_general(Title_clean, "Latin-ASCII"),
+    Title_clean = str_squish(Title_clean),
+    Title_short = str_trunc(Title_clean, width = 15)
+  ) %>%
+  ggplot(aes(x = reorder(Title_short, revenue_est), y = revenue_est, fill = revenue_est)) +
+  geom_col(alpha = 0.9) +
+  coord_flip() +
+  scale_fill_viridis_c(option = "C", guide = "none") +
+  scale_y_continuous(labels = scales::comma) +
+  labs(
+    title = "Highest Estimated Grossing Games",
+    x = "",
+    y = "Estimated Revenue (USD)"
+  ) +
+  theme_minimal(base_size = 14)
+
+
+```
+
+```{r, fig.width=10, fig.height=5, echo=FALSE, fig.align='center'}
+#show the graph
+(p1 | p2) +
+  plot_layout(guides = "collect") &
+  theme(plot.margin = ggplot2::margin(10, 10, 10, 10))
+```
+
+The revenue of purchasing games is highly unbalanced. A small few games, regardless of the genre, take home the large majority of the Revenue, and popularity.
+
+## Defining a Success Metric
+
+We will define revenue generated as our metric for success. This may not be the perfect statistic, as *success* of a game means something different to each developer. But for this analysis, that will be the assumption.
+
+# Analysis
+
+Below here is an analysis of a few different *possibly* relevant variables to the success of the games they create that game designers should be thinking about.
+
+## Analysis of Genre
+
+Steam doesn't categorize each game into a single genre, this is because they use a tagging system, where the developer gives their game a set of tags, comma seperated in the *Tags* column. Non-discrete genres are a problem for our analysis, to solve this I've decided to map all the tags into a given genre.
+
+We will also need a tag priority, the order matters here as were sorting games into the first relevant tag on the list, I'm showing my attempt, as it can be modified depending on your opinion of what tag goes in each genre.
+
+```{r}
+genre_map <- list(
+  Shooter      = c("Shooter", "FPS", "Third-Person Shooter", "Bullet Hell", "Arena Shooter"),
+  Survival     = c("Survival", "Open World Survival Craft", "Crafting", "Resource Management"),
+  Horror       = c("Horror", "Survival Horror", "Psychological Horror", "Gore"),
+  RPG          = c("RPG", "JRPG", "Action RPG", "CRPG", "Party-Based RPG"),
+  Strategy     = c("Strategy", "RTS", "Turn-Based Strategy", "Grand Strategy", "Real Time Tactics"),
+  Simulation   = c("Simulation", "Life Sim", "Farming Sim", "Automobile Sim", "Flight"),
+  Platformer   = c("Platformer", "2D Platformer", "3D Platformer", "Precision Platformer"),
+  Puzzle       = c("Puzzle", "Logic", "Match 3", "Puzzle Platformer"),
+  Sports       = c("Sports", "Racing", "Football", "Basketball", "Vehicular Combat"),
+  Adventure    = c("Adventure", "Story Rich", "Exploration", "Narrative", "Walking Simulator"),
+  Action       = c("Action", "Combat", "Hack and Slash", "Beat 'em up", "Fast-Paced"),
+  Indie        = c("Indie", "Experimental", "Minimalist", "Cozy", "Cute")
+)
+```
+
+```{r, echo=FALSE}
+assign_genre <- function(tag_string, genre_map) {
+  for (genre in names(genre_map)) {
+    patterns <- genre_map[[genre]]
+    if (any(grepl(paste(patterns, collapse = "|"), tag_string, ignore.case = TRUE))) {
+      return(genre)
+    }
+  }
+  return("Other")
+}
+```
+
+```{r, echo=FALSE}
+steam_genre_clean <- steam %>%
+  mutate(
+    Main_Genre = sapply(Tags, assign_genre, genre_map = genre_map)
+  )
+```
+
+We also filter the games that made less than \$1000 in total revenue, as it removes any low effort listings that I'm considering irrelevant.
+
+```{r}
+steam_genre_filtered <- steam_genre_clean %>%
+  filter(revenue_est > 1000)
+```
+
+Lets now look at the genres popularity and the *median* **revenue_est** for each genre.
+
+```{r, echo=FALSE}
+genre_summary <- steam_genre_filtered %>%
+  group_by(Main_Genre) %>%
+  summarise(
+    n_games = n(),
+    median_revenue = median(revenue_est, na.rm = TRUE),
+    median_reviews = median(`Reviews Total`, na.rm = TRUE)
+  ) %>%
+  arrange(desc(n_games))
+```
+
+```{r, echo=FALSE, fig.align='center'}
+p_genre_market_map <- genre_summary %>%
+  ggplot(aes(x = n_games, 
+             y = median_revenue, 
+             label = Main_Genre)) +
+  
+  # nicer points with varied colour
+  geom_point(size = 5, aes(colour = Main_Genre), alpha = 0.8) +
+  geom_text(nudge_y = 0.05, size = 3) +
+  scale_y_log10(labels = scales::comma) +
+  scale_x_log10(labels = scales::comma) +
+  scale_colour_viridis_d(option = "C") + 
+  labs(
+    title = "Genre Popularity vs Median Revenue",
+    x = "Number of Games in Genre (log scale)",
+    y = "Median Estimated Revenue (USD, log scale)"
+  ) +
+  
+  theme_gray() +
+  theme(legend.position = "none")   # hide legend since labels identify points
+
+p_genre_market_map
+
+```
+
+-   In broad strokes, it seems the number of games in a genre correlates with how much the median game in the genre makes.
+
+-   **Survival** and **Shooter** look to be the best performing categories, with **Survival** having less listings.
+
+Here's another way of viewing the same data, except we get a feeling for the distribution of the revenues within each genre.
+
+```{r, echo=FALSE, fig.align='center'}
+genre_counts <- steam_genre_clean %>%
+  count(Main_Genre) %>%
+  mutate(
+    Genre_Label = paste0(Main_Genre, " (", n, ")")
+  )
+
+steam_genre_labeled <- steam_genre_clean %>%
+  left_join(genre_counts, by = "Main_Genre")
+
+
+steam_genre_labeled <- steam_genre_labeled %>%
+  mutate(
+    Genre_Label = factor(
+      Genre_Label,
+      levels = genre_counts$Genre_Label[order(-genre_counts$n)]
+    )
+  )
+
+p_genre_revenue_box <- steam_genre_labeled %>%
+  ggplot(aes(x = revenue_est, y = Genre_Label, fill = Genre_Label)) +
+  geom_boxplot(
+    alpha = 0.7,
+    outlier.colour = "red",
+    outlier.size = 1.5,
+    width = 0.6
+  ) +
+  scale_x_log10(labels = scales::comma) +
+  scale_fill_viridis_d(option = "C", guide = "none") +  # hide legend if redundant
+  labs(
+    title = "Distribution of Estimated Revenue by Genre",
+    x = "Estimated Revenue (USD, log scale)",
+    y = "Genre (number of games shown in brackets)"
+  ) +
+  theme_gray() +
+  theme(
+    axis.text.y = element_text(size = 10),
+    plot.margin = ggplot2::margin(10, 20, 10, 10)
+  )
+
+  
+
+p_genre_revenue_box
+
+```
+
+We can see in both graphs **Survival** and **Horror** genres produce the best average revenues. We can see shooter is the genre with most listings, but before we move on, lets get a sense of how saturated any given genre is.
+
+### Hit Rate Probability Line Graph
+
+The lines display for an average game in each genre, the probability of making a given revenue.
+
+```{r, echo=FALSE}
+rev_thresholds <- 10^seq(0, 8, length.out = 200)  
+# from $1 to $100,000,000
+```
+
+```{r, echo=FALSE}
+hit_rate_data <- steam_genre_clean %>%
+  group_by(Main_Genre) %>%
+  summarise(revenue_list = list(revenue_est), .groups = "drop") %>%
+  mutate(
+    hit_rate_df = map(
+      revenue_list,
+      ~ tibble(
+          revenue_threshold = rev_thresholds,
+          hit_rate = sapply(rev_thresholds, function(t) mean(.x >= t))
+        )
+    )
+  ) %>%
+  select(Main_Genre, hit_rate_df) %>%
+  unnest(hit_rate_df)
+```
+
+```{r, echo=FALSE, fig.align='center'}
+p_hit_rate <- hit_rate_data %>%
+  ggplot(aes(
+    x = revenue_threshold,
+    y = hit_rate,
+    colour = Main_Genre
+  )) +
+  geom_line(linewidth = 0.8, alpha = 1) +
+  scale_x_log10(labels = scales::comma) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1)) +
+  labs(
+    title = "Hit Rate Curves by Genre",
+    subtitle = "Probability a game earns at least X revenue",
+    x = "Revenue Threshold (USD, log scale)",
+    y = "Probability of Earning ≥ X"
+  ) +
+  theme_gray(base_size = 13) + 
+  scale_colour_viridis_d(option = "C")
+p_hit_rate
+```
+
+It looks like, the best genre is **Horror** and **Survival** for generating revenue across all price points. One section to note is that at the *\$100,000* price point, we have a greater than 0% probability in many genres.
+
+## Analysis of Pricing
+
+Here we will look at how games are priced on steam's platform.
+
+### Price Distribution of Games on Steam
+
+We are going to bucket the price tiers, as this reflects how many people think about pricing their games, as the prices are clustered around the \$4.99, \$9.99, ... marks. Lets see how revenue distributions change depending on the pricing of a game.
+
+```{r, echo=FALSE}
+steam_price_buckets <- steam_genre_clean %>%
+  mutate(
+    price_bucket = case_when(
+      launch_price == 0 ~ "Free",
+      launch_price > 0   & launch_price <= 2.5  ~ "0–2.5",
+      launch_price > 2.5 & launch_price <= 5    ~ "2.5–5",
+      launch_price > 5   & launch_price <= 10   ~ "5–10",
+      launch_price > 10  & launch_price <= 15   ~ "10–15",
+      launch_price > 15  & launch_price <= 20   ~ "15–20",
+      launch_price > 20  & launch_price <= 30   ~ "20–30",
+      launch_price > 30  & launch_price <= 40   ~ "30–40",
+      launch_price > 40  & launch_price <= 50   ~ "40–50",
+      launch_price > 50  & launch_price <= 60   ~ "50–60",
+      launch_price > 60                        ~ "60+"
+    ),
+    price_bucket = factor(
+      price_bucket,
+      levels = c(
+        "Free", "0–2.5", "2.5–5", "5–10", "10–15",
+        "15–20", "20–30", "30–40", "40–50", "50–60", "60+"
+      )
+    )
+  )
+
+```
+
+```{r, echo=FALSE, fig.align='center'}
+p_price_bucket <- steam_price_buckets %>%
+  ggplot(aes(x = price_bucket, y = revenue_est)) +
+  
+  # boxplot layer (neutral colour)
+  geom_boxplot(
+    outlier.shape = NA,
+    fill = "grey90",
+    colour = "grey40",
+    width = 0.6
+  ) +
+  
+  # jittered points coloured by price bucket
+  geom_jitter(
+    aes(colour = price_bucket),
+    alpha = 0.1,
+    width = 0.15,
+    height = 0,
+    size = 1.2
+  ) +
+  
+  # log scale for revenue
+  scale_y_log10(labels = scales::comma) +
+  
+  # nice qualitative palette for categories
+  scale_colour_viridis_d(option = "C") +
+  
+  labs(
+    title = "Revenue Distribution by Launch Price Tier",
+    subtitle = "(points show individual games)",
+    x = "Launch Price Tier (USD)",
+    y = "Estimated Revenue (USD, log scale)",
+    colour = "Price Tier"
+  ) +
+  
+  theme_gray(base_size = 13) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    panel.grid.minor = element_blank()
+  )
+
+p_price_bucket
+
+
+```
+
+We can easily see that less games are priced at the higher tiers, but also make a greater median in money. However, this doesn't mean you should price your game at \$50-\$60, as the statistic is skewed by the relatively high proportion of AAA games that are priced in this bracket.
+
+### Launch Prices of Steam Games
+
+Using the same price buckets as before, lets take a look at the distribution of what price points the games we looked at are being set.
+
+```{r, echo=FALSE, fig.align='center'}
+price_breaks <- c(
+  -0.01, 0.01, 2.5, 5, 10, 15, 20, 30, 40, 50, 60, 80
+)
+
+
+p_price_hist <- steam_price_buckets %>%
+  ggplot(aes(x = launch_price, fill = price_bucket)) +
+  
+  geom_histogram(
+    breaks = price_breaks,
+    colour = "white",
+    alpha = 0.9,
+    linewidth = 0.4
+  ) +
+  
+  scale_fill_viridis_d(option = "C") +
+  
+  scale_x_continuous(
+    breaks = c(0, 2.5, 5, 10, 15, 20, 30, 40, 50, 60, 80),
+    labels = scales::dollar_format(prefix = "$")
+  ) +
+  
+  labs(
+    title = "Histogram of Launch Prices on Steam",
+    subtitle = "Most are priced between $2.50 and $10",
+    x = "Launch Price (USD)",
+    y = "Number of Games",
+    fill = "Price Tier"
+  ) +
+  
+  theme_gray(base_size = 13) +
+  theme(
+    axis.text.x = element_text(angle = 90, hjust = 1),
+    panel.grid.minor = element_blank(),
+    plot.title = element_text(face = "bold")
+  )
+
+p_price_hist
+```
+
+We can see most games are priced around the \$2.50 to \$10 price range.
+
+### Price and Review Score Heat map
+
+Another way we can sort the data is by looking at games that fall in specific buckets of both **Launch Price** and also **Review Score** (a measure of how well made). To see the relationship between how well made and the pricing of games has on the resultant **Median Revenue**.
+
+```{r, echo=FALSE}
+#create the buckets for review scores
+steam_price_buckets <- steam_price_buckets %>%
+  mutate(
+    review_bucket = cut(
+      review_score,
+      breaks = c(0, 60, 70, 85, 95, 100),
+      labels = c("0–60", "60–70", "70–85", "85–95", "95–100"),
+      include.lowest = TRUE
+    )
+  )
+
+```
+
+```{r, echo=FALSE, fig.align='center'}
+heatmap_data <- steam_price_buckets %>%
+  group_by(price_bucket, review_bucket) %>%
+  summarise(
+    median_revenue = median(revenue_est, na.rm = TRUE),
+    log_median_revenue = log10(median_revenue + 1),
+    .groups = "drop"
+  )
+
+
+p_price_score_heatmap <- heatmap_data %>%
+  ggplot(aes(x = review_bucket, y = price_bucket, fill = log_median_revenue)) +
+  
+  geom_tile(colour = "white", linewidth = 0.5) +
+  
+  scale_fill_viridis_c(
+  option = "C",
+  name = "Median Revenue (USD)",
+  labels = function(x) scales::comma(10^x)
+  ) +
+  
+  labs(
+    title = "Price and Review Score Interactions",
+    subtitle = "Buckets for Log median revenue and review score",
+    x = "Review Score (%)",
+    y = "Launch Price (USD)"
+  ) +
+  
+  theme_gray(base_size = 13) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    panel.grid = element_blank(),
+    plot.title = element_text(face = "bold")
+  )
+p_price_score_heatmap
+```
+
+As we can see, the sweet spot seems to be pricing games at the 50-60 bracket to maximize revenue, however as noted before, this is probably skewed, as only developers that produce AAA games price their games in this bracket.
+
+## Another Approach: Random Forest
+
+In a Random Forest, our goal here is to see how the changing of different variables affect the expected revenue a given game generates.
+
+```{r, echo=FALSE}
+# --- 1. Clean revenue_est (remove $ and commas if needed) ---
+steam_price_buckets <- steam_price_buckets %>%
+  mutate(
+    revenue_est = as.numeric(gsub("[\\$,]", "", revenue_est))
+  )
+
+# --- 2. Clean review_score (remove % if needed) ---
+steam_price_buckets <- steam_price_buckets %>%
+  mutate(
+    review_score = as.numeric(gsub("%", "", review_score))
+  )
+
+# --- 3. Ensure launch_price is numeric ---
+steam_price_buckets <- steam_price_buckets %>%
+  mutate(
+    launch_price = as.numeric(launch_price)
+  )
+
+# --- 4. Remove absurd price outliers (e.g., > £200) ---
+steam_price_buckets <- steam_price_buckets %>%
+  filter(launch_price < 200)
+
+# --- 5. Build the modelling dataset ---
+steam_model <- steam_price_buckets %>%
+  mutate(
+    log_revenue   = log10(revenue_est + 1),
+    release_year  = year(release_date),
+    release_month = factor(month(release_date, label = TRUE))
+  ) %>%
+  select(
+    log_revenue,
+    review_score,
+    launch_price,
+    release_year,
+    release_month
+  )
+```
+
+```{r, echo=FALSE}
+rf_model <- randomForest(
+  log_revenue ~ review_score + launch_price + release_year + release_month,
+  data = steam_model,
+  ntree = 10,
+  mtry = 3,
+  importance = TRUE
+)
+```
+
+```{r, echo=FALSE}
+pdp_review <- partial(rf_model, pred.var = "review_score", train = steam_model)
+pdp_price  <- partial(rf_model, pred.var = "launch_price", train = steam_model,
+                      pred.grid = data.frame(launch_price = seq(0, 60, by = 1)))
+pdp_year   <- partial(rf_model, pred.var = "release_year", train = steam_model)
+pdp_month  <- partial(rf_model, pred.var = "release_month", train = steam_model)
+
+# ---------------------------
+# 2. Convert yhat from log10 to actual revenue
+# ---------------------------
+
+pdp_review$revenue <- 10^(pdp_review$yhat)
+pdp_price$revenue  <- 10^(pdp_price$yhat)
+pdp_year$revenue   <- 10^(pdp_year$yhat)
+pdp_month$revenue  <- 10^(pdp_month$yhat)
+
+# ---------------------------
+# 3. Shared y-axis range
+# ---------------------------
+
+max_rev <- max(
+  pdp_review$revenue,
+  pdp_price$revenue,
+  pdp_year$revenue,
+  pdp_month$revenue
+)
+
+# ---------------------------
+# 4. Build polished PDP plots
+# ---------------------------
+
+pdp_review_plot <- ggplot(pdp_review, aes(review_score, revenue)) +
+  geom_line(colour = viridis(1, option = "C")) +
+  geom_smooth(
+    method = "loess", se = TRUE,
+    colour = viridis(1, option = "C"),
+    fill = viridis(1, option = "C", alpha = 0.3)
+  ) +
+  scale_y_continuous(limits = c(0, max_rev), labels = scales::comma) +
+  labs(
+    title = "Effect of Review Score",
+    x = "Review Score",
+    y = "Predicted Revenue (£)"
+  ) +
+  theme_minimal(base_size = 14)
+
+
+pdp_price_plot <- ggplot(pdp_price, aes(launch_price, revenue)) +
+  geom_line(colour = viridis(1, option = "C")) +
+  geom_smooth(
+    method = "loess", se = TRUE,
+    colour = viridis(1, option = "C"),
+    fill = viridis(1, option = "C", alpha = 0.3)
+  ) +
+  scale_y_continuous(limits = c(0, max_rev), labels = scales::comma) +
+  labs(
+    title = "Effect of Launch Price",
+    x = "Launch Price (£)",
+    y = "Predicted Revenue (£)"
+  ) +
+  theme_minimal(base_size = 14)
+
+
+pdp_year_plot <- ggplot(pdp_year, aes(release_year, revenue)) +
+  geom_line(colour = viridis(1, option = "C")) +
+  geom_smooth(
+    method = "loess", se = TRUE,
+    colour = viridis(1, option = "C"),
+    fill = viridis(1, option = "C", alpha = 0.3)
+  ) +
+  scale_y_continuous(limits = c(0, max_rev), labels = scales::comma) +
+  labs(
+    title = "Effect of Release Year",
+    x = "Release Year",
+    y = "Predicted Revenue (£)"
+  ) +
+  theme_minimal(base_size = 14)
+
+
+pdp_month_plot <- ggplot(pdp_month, aes(release_month, revenue, group = 1)) +
+  geom_line(colour = viridis(1, option = "C")) +
+  geom_smooth(
+    method = "loess", se = TRUE,
+    colour = viridis(1, option = "C"),
+    fill = viridis(1, option = "C", alpha = 0.3)
+  ) +
+  scale_y_continuous(limits = c(0, max_rev), labels = scales::comma) +
+  labs(
+    title = "Effect of Release Month",
+    x = "Release Month",
+    y = "Predicted Revenue (£)"
+  ) +
+  theme_minimal(base_size = 14)
+
+```
+
+```{r, fig.width=12, fig.height=10, echo=FALSE, fig.align='center'}
+(pdp_review_plot | pdp_price_plot) /
+(pdp_year_plot   | pdp_month_plot)
+
+```
+
+-   The **Predicted Revenue** on the Y axis has been set the same across graphs for comparison purposes.
+
+-   Here we can see (unsurprisingly), the better **Launch price** and **Review scores** have the biggest impact on the overall revenue of a given game, and also **Review Scores** for unsurprising reasons, **Launch Price** because only AAA developers release games at the \$60 range.
+
+-   **Release Year** and **Release Month**, have little to no impact.
+
+# Conclusion
+
+- **Horror** and **Survival** punch above their weight, though most genres follow the trend of **saturation** correlating with **median revenue**.
+
+- Higher prices only work for games that already look and feel like AAA titles. For most developers, it seems the $10 range is the best.
+
+- **review score** seems to be the strongest correlate of revenue. I.e **Quality** matters more than timing, price, and genre.
+
+
